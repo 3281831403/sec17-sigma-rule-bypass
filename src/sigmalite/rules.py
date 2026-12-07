@@ -1,4 +1,39 @@
-"""Sigma style rule matcher: parse, compile, match, evaluate, report."""
+"""Sigma style rule matcher: parse, compile, match, evaluate, report.
+
+Pipeline stages: parse -> compile -> match -> evaluate -> report.
+
+Contract implemented here:
+
+* A rule has exactly three sections: ``title``, ``level``, ``detection``.
+  The level is one of ``low``/``medium``/``high``/``critical``.
+* The detection section contains exactly one condition string and at least
+  one selection. Selection names and rule field names are lowercase
+  identifiers; field names may contain dots. Modifiers are only
+  ``contains``, ``startswith``, ``endswith`` and ``all``; an unknown
+  modifier voids the whole rule at parse time.
+* String matching is case-insensitive. Numbers and decimal strings compare
+  by numeric value. Booleans never compare equal to strings.
+* In plain (equals) matching, ``*`` matches any length (including empty)
+  and ``?`` matches exactly one character; every other character is
+  literal and is never interpreted as a regex metacharacter.
+* A list of patterns matches when any pattern hits by default; with the
+  ``all`` modifier every pattern must hit.
+* A missing field never matches. An empty pattern only matches when the
+  event actually carries the field (and, for exact matching, the value is
+  empty). Event field names and rule field names are matched
+  case-insensitively.
+* Condition grammar: ``and`` binds tighter than ``or``; ``not`` applies
+  only to the single term immediately following it (a selection name or a
+  parenthesised group); parentheses group explicitly.
+* A condition referencing an undeclared selection is a bad rule and is
+  rejected at compile time.
+* Repeated evaluation of the same event is deterministic and neither
+  evaluation nor reporting mutates the rule or the event. The audit record
+  contains the title, level, the hit-selection set and the per-selection
+  truth values.
+* A failure at any stage returns the stage prefix up to and including that
+  stage and produces no audit record.
+"""
 
 from __future__ import annotations
 
@@ -8,17 +43,22 @@ ERROR = "invalid sigma rule"
 STAGES = ("parse", "compile", "match", "evaluate", "report")
 LEVELS = ("low", "medium", "high", "critical")
 MODIFIERS = ("contains", "startswith", "endswith", "all")
+STRING_MODIFIERS = ("contains", "startswith", "endswith")
 MAX_CONDITION = 256
 MAX_PATTERNS = 16
 NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 FIELD = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 TOKEN = re.compile(r"\(|\)|[A-Za-z_][A-Za-z0-9_]*")
+DECIMAL_INT = re.compile(r"^[+-]?\d+$")
+DECIMAL_NUMBER = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 RULE_KEYS = ("title", "level", "detection")
 BUNDLE_KEYS = ("rule", "event")
 MISSING = object()
 
 __all__ = (
     "STAGES",
+    "LEVELS",
+    "MODIFIERS",
     "profile",
     "parse_rule",
     "compile_rule",
@@ -57,6 +97,10 @@ def profile():
     }
 
 
+# ---------------------------------------------------------------------------
+# Stage 1: parse -- envelope, sections, selections and field/modifier keys
+# ---------------------------------------------------------------------------
+
 def parse_rule(rule):
     """Validate the rule envelope and split detection into selections."""
     if not isinstance(rule, dict) or set(rule) != set(RULE_KEYS):
@@ -86,12 +130,15 @@ def parse_rule(rule):
             if not isinstance(key, str) or not key:
                 _fail()
             parts = key.split("|")
+            # Rule field names are case-insensitive; fold them to the
+            # canonical lowercase form before validating the identifier.
             field = parts[0].lower()
             if not FIELD.match(field):
                 _fail()
             modifiers = parts[1:]
             for modifier in modifiers:
                 if modifier not in MODIFIERS:
+                    # Unknown modifier voids the entire rule.
                     _fail()
             if isinstance(value, list):
                 if not 1 <= len(value) <= MAX_PATTERNS:
@@ -118,12 +165,17 @@ def parse_rule(rule):
     }
 
 
+# ---------------------------------------------------------------------------
+# Condition grammar: or < and < not < primary (name | '(' condition ')')
+# ---------------------------------------------------------------------------
+
 def _parse_condition(condition):
     tokens = TOKEN.findall(condition)
     if not tokens:
         _fail()
     node = _parse_or(tokens)
     if tokens:
+        # Leftover tokens (bad operator sequence, stray punctuation, ...).
         _fail()
     return node
 
@@ -133,10 +185,10 @@ def _peek(tokens):
 
 
 def _parse_or(tokens):
-    node = _parse_not(tokens)
-    while _peek(tokens) in ("or", "and"):
-        operator = tokens.pop(0)
-        node = (operator, node, _parse_not(tokens))
+    node = _parse_and(tokens)
+    while _peek(tokens) == "or":
+        tokens.pop(0)
+        node = ("or", node, _parse_and(tokens))
     return node
 
 
@@ -151,7 +203,9 @@ def _parse_and(tokens):
 def _parse_not(tokens):
     if _peek(tokens) == "not":
         tokens.pop(0)
-        return ("not", _parse_or(tokens))
+        # ``not`` binds to exactly one following term; recursing here lets
+        # that term be a name, a parenthesised group, or another not.
+        return ("not", _parse_not(tokens))
     return _parse_primary(tokens)
 
 
@@ -172,15 +226,30 @@ def _parse_primary(tokens):
     return ("name", token)
 
 
-def _glob(pattern):
-    pieces = ["^"]
-    for char in pattern:
-        if char == "*":
-            pieces.append(".*")
-        else:
-            pieces.append(char)
-    pieces.append("$")
-    return re.compile("".join(pieces), re.IGNORECASE)
+def _check_names(node, names):
+    kind = node[0]
+    if kind == "name":
+        if node[1] not in names:
+            # A condition may only reference selections declared in the
+            # detection section; reject such rules at compile time.
+            _fail()
+        return
+    if kind == "not":
+        _check_names(node[1], names)
+        return
+    _check_names(node[1], names)
+    _check_names(node[2], names)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: compile -- parse the condition and build executable conditions
+# ---------------------------------------------------------------------------
+
+def _modifier(modifiers):
+    for modifier in STRING_MODIFIERS:
+        if modifier in modifiers:
+            return modifier
+    return "equals"
 
 
 def compile_rule(parsed):
@@ -194,13 +263,19 @@ def compile_rule(parsed):
     for name, fields in parsed["selections"].items():
         conditions = []
         for field, modifiers, patterns in fields:
-            condition = {"field": field, "all": "any" in modifiers, "patterns": []}
+            condition = {
+                "field": field,
+                # ``all`` is the list quantifier: present -> every pattern
+                # must hit; absent -> any pattern may hit.
+                "all": "all" in modifiers,
+                "modifier": _modifier(modifiers),
+                "patterns": [],
+            }
             for pattern in patterns:
-                if isinstance(pattern, int):
+                if isinstance(pattern, int) and not isinstance(pattern, bool):
                     condition["patterns"].append(("number", pattern))
                 else:
                     condition["patterns"].append(("text", pattern))
-            condition["modifier"] = _modifier(modifiers)
             conditions.append(condition)
         compiled[name] = conditions
     return {
@@ -215,44 +290,78 @@ def compile_rule(parsed):
     }
 
 
-def _modifier(modifiers):
-    for modifier in ("contains", "startswith", "endswith"):
-        if modifier in modifiers:
-            return modifier
-    return "equals"
+# ---------------------------------------------------------------------------
+# Matching primitives
+# ---------------------------------------------------------------------------
+
+def _glob_regex(pattern):
+    """Translate the restricted wildcard grammar to a fully anchored regex.
+
+    ``*`` stands for any run of characters (possibly empty), ``?`` for
+    exactly one character. Every other character is escaped so that pattern
+    text is matched literally and never acts as a regex metacharacter.
+    """
+    pieces = ["^"]
+    for char in pattern:
+        if char == "*":
+            pieces.append(".*")
+        elif char == "?":
+            pieces.append(".")
+        else:
+            pieces.append(re.escape(char))
+    pieces.append("$")
+    return re.compile("".join(pieces), re.IGNORECASE | re.DOTALL)
 
 
-def _check_names(node, names):
-    kind = node[0]
-    if kind == "name":
-        if node[1] in ("and", "or", "not"):
-            _fail()
-        return
-    if kind == "not":
-        _check_names(node[1], names)
-        return
-    _check_names(node[1], names)
-    _check_names(node[2], names)
+# Backward-compatible private alias for the glob compiler.
+_glob = _glob_regex
 
 
 def _text(value):
+    """String form used by the string modifiers.
+
+    Booleans are their own type and have no string form under the contract;
+    other non-string/non-number values (lists, dicts, None) do not match.
+    """
     if isinstance(value, bool):
         return None
-    if isinstance(value, int):
-        return str(value)
     if isinstance(value, str):
         return value
+    if isinstance(value, int):
+        return str(value)
+    return None
+
+
+def _decimal_number(value):
+    """Numeric value of a number or a decimal string.
+
+    Returns None for values that are not numeric (including booleans, which
+    must not be coerced into numbers).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        candidate = value.strip()
+        if DECIMAL_INT.match(candidate):
+            return int(candidate)
+        if DECIMAL_NUMBER.match(candidate):
+            return float(candidate)
     return None
 
 
 def _equal(field_value, pattern):
-    if isinstance(pattern, bool) or isinstance(field_value, bool):
-        return field_value is pattern
-    if isinstance(pattern, int):
-        return field_value == pattern
-    if isinstance(field_value, int):
-        return str(field_value) == pattern
-    return isinstance(field_value, str) and field_value == pattern
+    """Equality for a numeric rule pattern against an event value.
+
+    Numbers and decimal strings are compared by numeric value, so the rule
+    ``{"port": 445}`` matches the event field ``"445"``. Booleans and
+    non-numeric strings never match.
+    """
+    number = _decimal_number(field_value)
+    if number is None:
+        return False
+    return number == pattern
 
 
 def _field_match(field_value, kind, pattern, modifier):
@@ -262,34 +371,63 @@ def _field_match(field_value, kind, pattern, modifier):
     if text is None:
         return False
     if modifier == "equals":
-        return _glob(pattern).match(text) is not None
-    lowered = text
-    target = pattern
+        # Plain value matching is wildcard/glob matching, case-insensitive.
+        return _glob_regex(pattern).match(text) is not None
+    needle = pattern.lower()
+    haystack = text.lower()
     if modifier == "contains":
-        return target in lowered
+        return needle in haystack
     if modifier == "startswith":
-        return lowered.startswith(target)
-    return target in lowered
+        return haystack.startswith(needle)
+    if modifier == "endswith":
+        return haystack.endswith(needle)
+    return False
 
+
+def _lookup_field(event, field):
+    """Find ``field`` in the event ignoring name case.
+
+    Returns ``(present, value)``. A case-insensitive name match counts as
+    present even when the value is None or an empty string; absence is
+    reported via the MISSING sentinel by the caller.
+    """
+    for key, value in event.items():
+        if isinstance(key, str) and key.lower() == field:
+            return True, value
+    return False, MISSING
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: match -- one compiled selection against one event
+# ---------------------------------------------------------------------------
 
 def match_selection(compiled_selection, event):
     """Match one selection body against the event."""
     if not isinstance(compiled_selection, list) or not isinstance(event, dict):
         _fail()
-    lowered = dict(event)
     for condition in compiled_selection:
-        value = lowered.get(condition["field"], "")
+        field = condition["field"]
+        present, value = _lookup_field(event, field)
+        if not present:
+            # Missing fields never match, regardless of the pattern
+            # (including an empty or ``*`` pattern).
+            return False
         results = [
             _field_match(value, kind, pattern, condition["modifier"])
             for kind, pattern in condition["patterns"]
         ]
         if condition["all"]:
-            if not all(results):
-                return False
-        elif not any(results):
+            matched = all(results)
+        else:
+            matched = any(results)
+        if not matched:
             return False
     return True
 
+
+# ---------------------------------------------------------------------------
+# Stage 4: evaluate -- every selection trace plus the condition verdict
+# ---------------------------------------------------------------------------
 
 def _eval_node(node, trace):
     kind = node[0]
@@ -324,6 +462,10 @@ def evaluate(compiled, event):
     }
 
 
+# ---------------------------------------------------------------------------
+# Stage 5: report -- the reproducible audit record
+# ---------------------------------------------------------------------------
+
 def report(evaluated):
     """Emit the audit record for the verdict."""
     if evaluated.get("stage") != "evaluate":
@@ -337,12 +479,18 @@ def report(evaluated):
             "title": evaluated["title"],
             "level": evaluated["level"],
             "matched": evaluated["matched"],
+            # Per-selection truth values, in declaration order.
             "trace": dict(evaluated["trace"]),
+            # The hit-selection set, sorted so records are reproducible.
             "hits": sorted(name for name, hit in evaluated["trace"].items() if hit),
         }
     ]
     return state
 
+
+# ---------------------------------------------------------------------------
+# Driver: run the whole pipeline with stage-prefix failure handling
+# ---------------------------------------------------------------------------
 
 def run_rule(bundle):
     """Drive parse, compile, evaluate and report with stage rollback."""
